@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SUN 강화 기댓값 계산기 — 예제</title>
+  <style>
+    body{font-family:system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", 'Apple SD Gothic Neo', sans-serif; max-width:980px;margin:24px auto;padding:0 16px;color:#111}
+    h1{font-size:1.4rem;margin-bottom:8px}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+    label{display:block;font-size:0.9rem}
+    input[type=number]{width:100%;padding:6px;border:1px solid #ddd;border-radius:6px}
+    select,button{padding:8px;border-radius:8px;border:1px solid #bbb;background:white}
+    .card{border:1px solid #eee;padding:12px;border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,0.04);margin-bottom:12px}
+    table{width:100%;border-collapse:collapse;margin-top:8px}
+    th,td{padding:8px;border-bottom:1px solid #f0f0f0;text-align:right}
+    th{background:#fafafa;text-align:left}
+    .muted{color:#666;font-size:0.9rem}
+  </style>
+</head>
+<body>
+  <h1>SUN 강화 기댓값 계산기 (예제)</h1>
+  <div class="card">
+    <div class="grid">
+      <div>
+        <label>목표 강화 단계</label>
+        <select id="target"></select>
+      </div>
+      <div>
+        <label>카드 가격 (억)</label>
+        <input id="cardPrice" type="number" step="0.01" value="0.1">
+      </div>
+      <div>
+        <label>실패 시 복구 반영 계수 (예: 0.88)</label>
+        <input id="recoveryFactor" type="number" step="0.01" value="0.88">
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>단계별 재료비용 (억)</h3>
+    <div id="materials" class="grid"></div>
+    <p class="muted">기본 성공확률은: 1→2:100%, 2→3:81%, 3→4:64%, 4→5:50%, 5→6:26%, 6→7:15%, 7→8:7%, 8→9:5%, 9→10:4%, 10→11:3%, 11→12:2%, 12→13:1%</p>
+  </div>
+
+  <div style="display:flex;gap:8px;margin-bottom:12px">
+    <button id="calc">계산</button>
+    <button id="reset">기본값으로</button>
+  </div>
+
+  <div id="result" class="card">
+    <h3>최종 결과</h3>
+    <div id="summary"></div>
+    <div id="tableWrap"></div>
+  </div>
+
+<script>
+// 성공 확률 (단계 i -> i+1) (percent)
+const probs = [1.00, 0.81, 0.64, 0.50, 0.26, 0.15, 0.07, 0.05, 0.04, 0.03, 0.02, 0.01]; // 1->2 ... 12->13
+
+const MAX_STAGE = 13;
+const materialsEl = document.getElementById('materials');
+const targetEl = document.getElementById('target');
+for(let i=2;i<=MAX_STAGE;i++){ // targets 2..13
+  const opt = document.createElement('option'); opt.value = i; opt.textContent = i+"단계"; targetEl.appendChild(opt);
+}
+// create inputs for each level attempt cost (for i -> i+1 use index i)
+function makeInputs(defaults){
+  materialsEl.innerHTML='';
+  for(let i=1;i<MAX_STAGE;i++){
+    const wrap = document.createElement('div');
+    const label = document.createElement('label');
+    label.textContent = (i+"단계 → " + (i+1) + "단계 (성공률 " + (Math.round(probs[i-1]*10000)/100) + "% )");
+    const inp = document.createElement('input'); inp.type='number'; inp.step='0.01'; inp.value = defaults[i] ?? 0.1; inp.id = 'cost_'+i;
+    wrap.appendChild(label); wrap.appendChild(inp); materialsEl.appendChild(wrap);
+  }
+}
+const defaultCosts = {};
+for(let i=1;i<MAX_STAGE;i++) defaultCosts[i]=0.1; // 억 단위 기본값
+makeInputs(defaultCosts);
+
+function readCosts(){
+  const costs = [];
+  for(let i=1;i<MAX_STAGE;i++){
+    const v = parseFloat(document.getElementById('cost_'+i).value) || 0;
+    costs[i]=v;
+  }
+  return costs;
+}
+
+// Build and solve linear equations for expected cost E[i] to reach target from i
+function solveExpectedCosts(cardPrice, costs, target){
+  // states: stage numbers 1..target. E[target] = 0 (already reached)
+  // For i < target: E[i] = (cardPrice + costs[i]) + p_i * E[i+1] + (1-p_i) * E[fail_state]
+  // fail_state = 1 for i <=7 (since failing resets to 1), otherwise fail_state = i (no downgrade)
+  const n = target; // 1..target
+  // We'll solve linear system Ax = b for x = [E1..E_{target-1}]
+  const m = target-1;
+  if(m<=0) return {E:[], total:0};
+  // initialize A and b
+  const A = Array.from({length:m}, ()=>Array(m).fill(0));
+  const b = Array(m).fill(0);
+
+  for(let i=1;i<=m;i++){
+    const row = i-1;
+    const p = probs[i-1] ?? 0; // probability for i->i+1
+    const attemptCost = (cardPrice + (costs[i]||0));
+    b[row] = attemptCost;
+    // coefficient for E[i]
+    A[row][row] = 1;
+    // subtract p * E[i+1]
+    if(i+1 === target){
+      // E[target] = 0, so nothing to put in A
+    } else {
+      A[row][row+1] -= p;
+    }
+    // failure part adds (1-p)*E[fail_state]
+    const fail_state = (i<=7) ? 1 : i; // per rules
+    if(fail_state === i){
+      // E[i] appears on RHS -> move to LHS
+      A[row][row] -= (1-p);
+    } else {
+      // fail_state is 1 -> E[1] variable index 0
+      A[row][0] -= (1-p);
+    }
+  }
+
+  // solve linear system with Gaussian elimination
+  // convert to augmented matrix
+  const M = A.map((r,i)=>r.concat([b[i]]));
+  const rows = M.length, cols = m;
+  let r=0,c=0;
+  while(r<rows && c<cols){
+    // find pivot
+    let pivot = r;
+    for(let i=r;i<rows;i++) if(Math.abs(M[i][c])>Math.abs(M[pivot][c])) pivot=i;
+    if(Math.abs(M[pivot][c])<1e-12){ c++; continue; }
+    // swap
+    [M[r], M[pivot]] = [M[pivot], M[r]];
+    // normalize
+    const div = M[r][c];
+    for(let j=c;j<=cols;j++) M[r][j] /= div;
+    // eliminate
+    for(let i=0;i<rows;i++) if(i!==r){
+      const mult = M[i][c];
+      for(let j=c;j<=cols;j++) M[i][j] -= mult * M[r][j];
+    }
+    r++; c++;
+  }
+  // read solution
+  const E = Array(target+1).fill(0);
+  for(let i=0;i<m;i++) E[i+1] = M[i][cols];
+  E[target]=0;
+  // total expected cost starting from stage 1
+  return {E, total:E[1]};
+}
+
+function formatNum(x){ return (Math.round(x*100)/100).toLocaleString() + ' 억'; }
+
+document.getElementById('calc').addEventListener('click', ()=>{
+  const target = parseInt(targetEl.value);
+  const cardPrice = parseFloat(document.getElementById('cardPrice').value) || 0;
+  const recoveryFactor = parseFloat(document.getElementById('recoveryFactor').value) || 1;
+  const costs = readCosts();
+  const sol = solveExpectedCosts(cardPrice, costs, target);
+  const adjTotal = sol.total * recoveryFactor;
+  const summaryEl = document.getElementById('summary');
+  summaryEl.innerHTML = `<p>전체 성공확률(단계 도달): <strong class='muted'>계산값은 내부 E[1] 기반 기대치로 표시됩니다</strong></p>
+  <p>총 기대 비용(이론값): <strong>${formatNum(sol.total)}</strong></p>
+  <p>실제 기대 비용(복구 반영): <strong>${formatNum(adjTotal)}</strong></p>`;
+
+  // build table
+  let html = '<table><thead><tr><th>단계</th><th>재료비(억)</th><th>성공률</th><th>누적 기대비용(E)</th></tr></thead><tbody>';
+  for(let i=1;i<=target;i++){
+    const cost = (i<MAX_STAGE)? (costs[i]||0) : 0;
+    const p = (i<MAX_STAGE)? ((probs[i-1]||0)*100).toFixed(2)+'%' : '-';
+    const e = (sol.E[i]||0);
+    html += `<tr><td>${i}</td><td>${cost.toFixed(2)}</td><td style='text-align:right'>${p}</td><td>${e? (Math.round(e*100)/100).toLocaleString() + ' 억' : '-'}</td></tr>`;
+  }
+  html += '</tbody></table>';
+  document.getElementById('tableWrap').innerHTML = html;
+});
+
+document.getElementById('reset').addEventListener('click', ()=>{ makeInputs(defaultCosts); document.getElementById('cardPrice').value = 0.1; document.getElementById('recoveryFactor').value=0.88; });
+
+// set defaults
+targetEl.value = 9;
+</script>
+</body>
+</html>
